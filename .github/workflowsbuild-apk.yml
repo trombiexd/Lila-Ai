@@ -1,0 +1,195 @@
+name: Build Laila APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CI_LOG: ${{ github.workspace }}/ci.log
+
+jobs:
+  build:
+    name: Compile Laila
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract Laila ZIP
+        shell: bash
+        run: |
+          {
+            set -euo pipefail
+            shopt -s nullglob
+            zips=(Laila*.zip laila*.zip)
+
+            if [ "${#zips[@]}" -lt 1 ]; then
+              echo "ERROR: No hay ningun ZIP de Laila en la raiz del repositorio."
+              ls -la
+              exit 1
+            fi
+
+            # Si hay varios ZIP, se usa el de version mas alta
+            ZIP="$(printf '%s\n' "${zips[@]}" | sort -V | tail -n 1)"
+            echo "Usando: $ZIP"
+            echo "LAILA_ZIP=$ZIP" >> "$GITHUB_ENV"
+
+            mkdir -p _laila_unpack
+            unzip -q "$ZIP" -d _laila_unpack
+
+            APP_GRADLE="$(find _laila_unpack -type f -path '*/app/build.gradle.kts' -print -quit)"
+            if [ -z "$APP_GRADLE" ]; then
+              echo "ERROR: El ZIP no contiene app/build.gradle.kts."
+              exit 1
+            fi
+
+            PROJECT_ROOT="$(dirname "$(dirname "$APP_GRADLE")")"
+            cp -a "$PROJECT_ROOT"/. .
+
+            test -f app/build.gradle.kts
+            test -f settings.gradle.kts
+            test -f gradlew
+            test -f gradle/wrapper/gradle-wrapper.jar
+            test -f gradle/wrapper/gradle-wrapper.properties
+            chmod +x gradlew
+            echo "Proyecto extraido y validado."
+          } 2>&1 | tee -a "$CI_LOG"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK, NDK and CMake
+        shell: bash
+        run: |
+          {
+            sdkmanager \
+              "platforms;android-36" \
+              "build-tools;36.0.0" \
+              "ndk;27.2.12479018" \
+              "cmake;3.22.1"
+          } 2>&1 | tee -a "$CI_LOG"
+
+      - name: Download pinned llama.cpp
+        shell: bash
+        run: |
+          {
+            set -euo pipefail
+            git clone --depth 1 --branch b10502 \
+              https://github.com/ggml-org/llama.cpp.git \
+              app/src/main/cpp/llama.cpp
+            test -f app/src/main/cpp/llama.cpp/include/llama.h
+          } 2>&1 | tee -a "$CI_LOG"
+
+      - name: Verify native sources and llama.cpp API
+        shell: bash
+        run: |
+          {
+            set -euo pipefail
+            test -f app/src/main/cpp/CMakeLists.txt
+            test -f app/src/main/cpp/laila_jni.cpp
+            grep -q 'llama_memory_clear(llama_get_memory(g_ctx), true)' app/src/main/cpp/laila_jni.cpp
+            for fn in llama_sampler_chain_init llama_sampler_init_penalties llama_sampler_init_top_k \
+                      llama_sampler_init_top_p llama_sampler_init_temp llama_sampler_init_dist \
+                      llama_sampler_init_greedy llama_sampler_sample llama_chat_apply_template \
+                      llama_model_chat_template llama_model_meta_val_str llama_model_n_ctx_train \
+                      llama_print_system_info llama_batch_get_one llama_n_batch llama_vocab_n_tokens; do
+              grep -q "$fn" app/src/main/cpp/llama.cpp/include/llama.h || { echo "ERROR: llama.h no contiene $fn"; exit 1; }
+            done
+            echo "--- firmas relevantes de llama.h ---"
+            grep -n -A4 'llama_sampler_init_penalties\|llama_chat_apply_template\|llama_model_chat_template' app/src/main/cpp/llama.cpp/include/llama.h | head -50 || true
+          } 2>&1 | tee -a "$CI_LOG"
+
+      - name: Build debug APK
+        shell: bash
+        run: |
+          set -o pipefail
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace 2>&1 | tee build.log | tee -a "$CI_LOG"
+
+      - name: Verify APK
+        run: test -s app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Resumen de exito
+        if: success()
+        shell: bash
+        run: |
+          SIZE="$(du -h app/build/outputs/apk/debug/app-debug.apk | cut -f1)"
+          {
+            echo "## ✅ Laila compiló bien"
+            echo
+            echo "- ZIP usado: \`${LAILA_ZIP:-desconocido}\`"
+            echo "- APK: \`app-debug.apk\` ($SIZE)"
+            echo "- Descárgalo en **Artifacts**, al final de esta página."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: laila-apk-${{ github.run_number }}
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Informe de fallo
+        if: failure()
+        shell: bash
+        run: |
+          LOG="$CI_LOG"
+          [ -f "$LOG" ] || LOG=/dev/null
+          {
+            echo "## ❌ Falló la compilación de Laila"
+            echo
+            echo "ZIP usado: \`${LAILA_ZIP:-no se llegó a elegir}\`"
+            echo
+            echo "**Copia todo este informe y pégalo en el chat.** Tiene solo las partes que fallaron."
+            echo
+            echo "### 1. Errores de Kotlin (líneas que empiezan con e:)"
+            echo '```'
+            grep -n '^e: ' "$LOG" | head -40 || true
+            echo '```'
+            echo
+            echo "### 2. Errores de C++ (compilador nativo)"
+            echo '```'
+            grep -n -B1 -A4 -E 'error:|undefined reference|fatal error' "$LOG" | head -80 || true
+            echo '```'
+            echo
+            echo "### 3. Resumen de Gradle (What went wrong)"
+            echo '```'
+            grep -n -A8 'What went wrong' "$LOG" | head -40 || true
+            echo '```'
+            echo
+            echo "### 4. Mensajes de error de los pasos de preparación"
+            echo '```'
+            grep -n -E '^ERROR:|No hay ningun ZIP|llama.h no contiene' "$LOG" | head -20 || true
+            echo '```'
+            echo
+            echo "### 5. Últimas 40 líneas del registro"
+            echo '```'
+            tail -n 40 "$LOG" || true
+            echo '```'
+          } > informe-fallo.md
+          # el resumen de GitHub admite ~1 MB; se recorta por seguridad
+          head -c 900000 informe-fallo.md >> "$GITHUB_STEP_SUMMARY"
+          # además queda como anotación visible arriba de la ejecución
+          echo "::error title=Falló la compilación de Laila::Abre la pestaña Summary de esta ejecución: ahí está el informe con los errores."
+
+      - name: Subir informe y registro completo (solo si falla)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: informe-fallo-${{ github.run_number }}
+          path: |
+            informe-fallo.md
+            ci.log
+          if-no-files-found: ignore
+          retention-days: 7
